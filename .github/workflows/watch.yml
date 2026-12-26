@@ -1,0 +1,53 @@
+name: court-watch
+
+on:
+  # 定期実行は、cron-job.org（外部サービス）が数分おきに、
+  # この workflow_dispatch を呼び出して行う。
+  # （GitHub側の schedule は動作が不安定だったため使わない）
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test=通知テスト / debug=画面確認 / watch=監視"
+        type: choice
+        default: test
+        options:
+          - test
+          - debug
+          - watch
+
+permissions:
+  contents: read
+
+# 前の実行が終わっていなければ待つ（同時に2つ動かない）
+concurrency:
+  group: court-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Restore seen slots
+        uses: actions/cache@v4
+        with:
+          path: state
+          key: seen-${{ github.run_id }}
+          restore-keys: seen-
+
+      - name: Run
+        run: python court_watcher.py
+        env:
+          MODE: ${{ github.event.inputs.mode || 'watch' }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
