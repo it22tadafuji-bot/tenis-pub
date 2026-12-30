@@ -19,7 +19,7 @@ from pathlib import Path
 
 # ===== 設定（ここを編集）=====
 BASE_URL = "https://kouen.sports.metro.tokyo.lg.jp/web/"
-PARKS = ["東綾瀬公園", "汐入公園", "舎人公園"]   # 監視する公園（種目・時間帯は共通）
+PARKS = ["東綾瀬公園", "汐入公園", "日比谷公園"]   # 監視する公園（種目・時間帯は共通）
 SPORT = "テニス（人工芝）"
 WEEKS = 8                                  # 見る週数の上限（通常は予約できる最終日で止まる）
 RELEASE_DAY = 22                           # 毎月この日の0時に、翌月分の枠が開放される
