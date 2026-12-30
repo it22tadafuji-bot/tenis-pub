@@ -19,7 +19,7 @@ from pathlib import Path
 
 # ===== 設定（ここを編集）=====
 BASE_URL = "https://kouen.sports.metro.tokyo.lg.jp/web/"
-PARK = "東綾瀬公園"
+PARKS = ["東綾瀬公園", "汐入公園", "舎人公園"]   # 監視する公園（種目・時間帯は共通）
 SPORT = "テニス（人工芝）"
 WEEKS = 8                                  # 見る週数の上限（通常は予約できる最終日で止まる）
 RELEASE_DAY = 22                           # 毎月この日の0時に、翌月分の枠が開放される
@@ -95,10 +95,10 @@ def wait_for_option(page, text: str, timeout: float = WAIT_SEC) -> None:
     raise RuntimeError(f"「{text}」が選択肢に出ませんでした")
 
 
-def search(page) -> None:
+def search(page, park: str) -> None:
     pick_option(page, SPORT)
-    wait_for_option(page, PARK)
-    pick_option(page, PARK)
+    wait_for_option(page, park)
+    pick_option(page, park)
     btn = page.locator("button:visible").filter(has_text=re.compile(r"^\s*検索\s*$"))
     if btn.count() == 0:                # ボタン以外の部品の場合に備える
         btn = page.locator("*:visible").filter(has_text=re.compile(r"^\s*検索\s*$"))
@@ -106,18 +106,18 @@ def search(page) -> None:
     wait_for_week(page)
 
 
-def open_and_search(page) -> None:
+def open_and_search(page, park: str) -> None:
     """トップを開いて検索する。失敗したらページを開き直して、数回までやり直す。"""
     last = None
     for attempt in range(1, ATTEMPTS + 1):
         try:
             page.goto(BASE_URL)
             page.wait_for_load_state("networkidle")
-            search(page)
+            search(page, park)
             return
         except Exception as e:
             last = e
-            print(f"検索に失敗（{attempt}/{ATTEMPTS}回目）: {e}")
+            print(f"検索に失敗（{park} {attempt}/{ATTEMPTS}回目）: {e}")
             page.wait_for_timeout(2000)
     raise last
 
@@ -244,6 +244,29 @@ def fmt(cell) -> str:
     return f"{d.month}/{d.day}({label[0]}) {hour}-{hour + 2}時 空き{n}面"
 
 
+def read_park(page, park: str, weeks: int, debug: bool) -> list:
+    open_and_search(page, park)
+    if debug:
+        print(f"\n===== {park}: 検索後の週表示（先頭の表）=====")
+        print(week_text(page)[:300])
+        print(json.dumps(week_rows(page), ensure_ascii=False))
+    return collect(page, weeks)
+
+
+def record_failure(failed: list, keys: set, seen: set) -> None:
+    """失敗した公園があれば、連続失敗回数を増やし、続いたら知らせる。"""
+    _, prev = load_state()
+    fails = prev + 1 if failed else 0
+    kept = {k for k in seen if any(k.startswith(f"{park} ") for park in failed)}
+    save_state(keys | kept, fails)
+    if failed:
+        print(f"読み取りに失敗した公園: {', '.join(failed)}（連続{fails}回目）")
+        if fails == FAIL_ALERT:
+            notify("【要確認】監視がうまく動いていません",
+                   f"{fails}回続けて、{'・'.join(failed)}の空き状況を読み取れませんでした。"
+                   "サイトの不調か、画面の変更かもしれません。")
+
+
 def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)
     if MODE == "test":
@@ -254,57 +277,60 @@ def main() -> int:
     from playwright.sync_api import sync_playwright
 
     debug = MODE == "debug"
+    results, failed = {}, []
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(locale="ja-JP", viewport={"width": 390, "height": 844})
         page.set_default_timeout(WAIT_SEC * 1000)
-        try:
-            open_and_search(page)
-            if debug:
-                print("\n===== 検索後の週表示（先頭の表）=====")
-                print(week_text(page)[:300])
-                print(json.dumps(week_rows(page), ensure_ascii=False))
-            cells = collect(page, 3 if debug else WEEKS)
-        except Exception as e:
-            print(f"エラー: {e}", file=sys.stderr)
+        for park in PARKS:
             try:
-                print("選択欄:", json.dumps(selects_info(page), ensure_ascii=False, indent=1))
-                print(week_text(page)[:600])
-            except Exception:
-                pass
-            browser.close()
-            if debug:
-                return 1
-            seen, fails = load_state()
-            fails += 1
-            save_state(seen, fails)
-            if fails == FAIL_ALERT:
-                notify("【要確認】監視がうまく動いていません",
-                       f"{fails}回続けて空き状況を読み取れませんでした。サイトの不調か、画面の変更かもしれません。")
-            print(f"失敗（連続{fails}回目）")
-            return 0
+                results[park] = read_park(page, park, 3 if debug else WEEKS, debug)
+            except Exception as e:
+                failed.append(park)
+                print(f"エラー（{park}）: {e}", file=sys.stderr)
+                try:
+                    print("選択欄:", json.dumps(selects_info(page), ensure_ascii=False, indent=1))
+                    print(week_text(page)[:600])
+                except Exception:
+                    pass
         browser.close()
 
-    open_cells = [c for c in cells if c[3] > 0]
-    target = [c for c in open_cells if wanted(c[1], c[2])]
-    print(f"{datetime.now():%H:%M} 読み取り{len(cells)}枠 / 空き{len(open_cells)}枠 / 通知対象{len(target)}枠")
+    seen, _ = load_state()
+    if not results:                      # 全部の公園で失敗
+        if debug:
+            return 1
+        record_failure(failed, set(), seen)
+        return 0
+
+    targets = []                         # [(公園, 枠)]
+    samples = []
+    for park, cells in results.items():
+        open_cells = [c for c in cells if c[3] > 0]
+        tgt = [c for c in open_cells if wanted(c[1], c[2])]
+        print(f"{datetime.now():%H:%M} {park}: 読み取り{len(cells)}枠 / 空き{len(open_cells)}枠 / 通知対象{len(tgt)}枠")
+        if debug:
+            print("  読み取った期間:", cells[0][0], "〜", cells[-1][0])
+            print("  空き（全部）:", [fmt(c) for c in open_cells])
+            print("  通知対象:", [fmt(c) for c in tgt])
+            samples += [f"{park} {fmt(c)}" for c in open_cells[:2]]
+        targets += [(park, c) for c in tgt]
+
     if debug:
-        print("読み取った期間:", cells[0][0], "〜", cells[-1][0])
-        print("空き（全部）:", [fmt(c) for c in open_cells])
-        print("通知対象:", [fmt(c) for c in target])
-        sample = "\n".join(fmt(c) for c in open_cells[:3]) or "（いまは空きなし）"
+        body = "\n".join(samples) or "（いまは空きなし）"
         notify("【確認用】読み取りに成功しました",
-               f"{PARK} {SPORT}\n空き{len(open_cells)}枠のうち先頭3枠:\n{sample}")
+               f"{SPORT}\n成功: {'・'.join(results)}"
+               + (f"\n失敗: {'・'.join(failed)}" if failed else "")
+               + f"\n{body}")
         print("確認用の通知を送信しました")
         return 0
 
-    seen, _ = load_state()
-    keys = {f"{c[0]} {c[2]}": c for c in target}
-    new = [c for k, c in keys.items() if k not in seen]
+    keys = {f"{park} {c[0]} {c[2]}": (park, c) for park, c in targets}
+    new = [pc for k, pc in keys.items() if k not in seen]
     if new:
-        notify(f"{PARK} {SPORT} に空き", "\n".join(fmt(c) for c in new[:10]))
+        notify(f"{SPORT}に空き",
+               "\n".join(f"{park} {fmt(c)}" for park, c in new[:12]))
         print(f"通知しました（新規{len(new)}枠）")
-    save_state(set(keys), 0)
+    record_failure(failed, set(keys), seen)
     return 0
 
 
